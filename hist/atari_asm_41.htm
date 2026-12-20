@@ -2,7 +2,7 @@
         "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <html>
 <head>
-<title></title>
+<title>Měření rychlosti programů běžících na mikroprocesoru MOS 6502</title>
 <meta name="Author" content="Pavel Tisnovsky" />
 <meta name="Generator" content="vim" />
 <meta http-equiv="content-type" content="text/html; charset=utf-8" />
@@ -23,7 +23,7 @@
 
 <body>
 
-<h1></h1>
+<h1>Měření rychlosti programů běžících na mikroprocesoru MOS 6502</h1>
 
 <h3>Pavel Tišnovský</h3>
 
@@ -31,7 +31,7 @@
 
 <h1>Úvodník</h1>
 
-<p></p>
+<p>V seriálu o vývoji aplikací pro mikropočítače Atari se neustále vracíme ke stejnému tématu: tvorbě efektivních a rychlých programů. Rychlost programů a kvalitu překladačů (typicky ActionC) lze zjistit simulací činnosti mikroprocesoru s měřením doby trvání jednotlivých instrukcí.</p>
 
 
 
@@ -48,8 +48,8 @@
 <p><a href="#k09">9. Nepodmíněné skoky</a></p>
 <p><a href="#k10">10. Podmíněné skoky (rozvětvení)</a></p>
 <p><a href="#k11">11. Projekt Tracer6502: měření doby trvání reálných aplikací</a></p>
-<p><a href="#k12">*** 12. Načtení obsahu souboru XEX do paměti simulovaného procesoru MOS 6502</a></p>
-<p><a href="#k13">*** 13. Simulace běhu programu s&nbsp;měřením počtu cyklů</a></p>
+<p><a href="#k12">12. Načtení obsahu souboru XEX do paměti simulovaného procesoru MOS 6502</a></p>
+<p><a href="#k13">13. Simulace běhu programu s&nbsp;měřením počtu cyklů</a></p>
 <p><a href="#k14">14. Výsledky měření pro triviální programy naprogramované v&nbsp;jazyku Action!</a></p>
 <p><a href="#k15">15. Výsledky měření pro programy, v&nbsp;nichž dochází k&nbsp;přechodu na jinou paměťovou stránku</a></p>
 <p><a href="#k16">16. Výsledky měření pro všechny varianty programu vyplňujícího blok paměti</a></p>
@@ -448,10 +448,291 @@ Total cycles: 15
 <p><a name="k12"></a></p>
 <h2 id="k12">12. Načtení obsahu souboru XEX do paměti simulovaného procesoru MOS 6502</h2>
 
+<p>Samotný simulátor Fake6502 očekává, že při svém spuštění bude mít
+k&nbsp;dispozici naplněné pole o velikosti přesně 64kB, ve kterém bude uložen
+obraz paměti dostupné mikroprocesoru MOS 6502. Jak ovšem takové pole
+inicializovat? Ve skutečnosti to není příliš těžké, protože překladač ActionC
+generuje soubory ve formátu XEX, s&nbsp;jejichž formátem jsme se již seznámili.
+Jen krátce: tento formát obsahuje dvoubajtovou hlavičku a poté sekvenci
+segmentů, přičemž u každého segmentu je určena jeho počáteční a koncová adresa
+v&nbsp;paměti. Postačuje nám tedy jednotlivé segmenty načítat a jejich obsah
+uložit do výše zmíněného pole 64kB:</p>
+
+<pre>
+<i>/* Memory accessible by MOS6502, filled by zeros automatically */</i>
+uint8_t memory[65536];
+...
+...
+...
+<i>/* Reads an entire binary file into a newly allocated buffer */</i>
+int <strong>read_file</strong>(const char *path, unsigned char **data, long *size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return 1;
+    }
+&nbsp;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    long length = ftell(f);
+    if (length &lt; 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 1;
+    }
+&nbsp;
+    unsigned char *buffer = malloc(length ? (size_t)length : 1);
+    if (!buffer) {
+        fclose(f);
+        return -1;
+    }
+&nbsp;
+    size_t n = fread(buffer, 1, (size_t)length, f);
+    if (n != (size_t)length || ferror(f)) {
+        free(buffer);
+        fclose(f);
+        return 1;
+    }
+&nbsp;
+    fclose(f);
+    *data = buffer;
+    *size = length;
+    return 0;
+}
+&nbsp;
+&nbsp;
+&nbsp;
+<i>/* Loads an Atari XEX file's segments into emulated memory. */</i>
+<i>/* Expects the XEX file to begin with the two-byte `$FF $FF` header. Each */</i>
+<i>/* segment contains a little-endian start address, end address, and the bytes */</i>
+<i>/* to copy into that address range. */</i>
+int <strong>read_xex_file_into_memory</strong>(const char *filename) {
+    unsigned char *bytes = NULL;
+    long           size = 0;
+&nbsp;
+    int status = read_file(filename, &amp;bytes, &amp;size);
+    if (status != 0) {
+        puts("Error reading XEX file");
+        return 1;
+    }
+    printf("Read XEX file of size %ld bytes\n", size);
+&nbsp;
+    if (size &lt; 2) {
+        puts("Missing XEX header");
+        free(bytes);
+        return 1;
+    }
+&nbsp;
+    if (bytes[0] != 0xff || bytes[1] != 0xff) {
+        puts("Broken XEX header, should be $ff $ff");
+        free(bytes);
+        return 1;
+    }
+&nbsp;
+    if (size &lt; 6) {
+        puts("Missing the first segment");
+        free(bytes);
+        return 1;
+    }
+&nbsp;
+    uint16_t index = 2;
+&nbsp;
+    while (index &lt; size) {
+        printf("\nCurrent index in XEX file: %d\n", index);
+&nbsp;
+        if (size - index &lt; 4) {
+            puts("Incomplete segment header");
+            free(bytes);
+            return 1;
+        }
+&nbsp;
+        uint16_t segment_start_address, segment_end_address;
+        segment_start_address = (uint16_t)bytes[index] + (bytes[index + 1] &lt;&lt; 8);
+        segment_end_address = (uint16_t)bytes[index + 2] + (bytes[index + 3] &lt;&lt; 8);
+        index += 4;
+&nbsp;
+        printf("Segment start address: $%04x\n", segment_start_address);
+        printf("Segment end address:   $%04x\n", segment_end_address);
+&nbsp;
+        if (segment_end_address &lt; segment_start_address) {
+            puts("Invalid segment address range");
+            free(bytes);
+            return 1;
+        }
+&nbsp;
+        uint16_t length = segment_end_address - segment_start_address + 1;
+&nbsp;
+        memcpy(memory + segment_start_address, bytes + index, length);
+        printf("Copied segment (%d bytes) into memory block $%04x..$%04x\n", length, segment_start_address, segment_end_address);
+&nbsp;
+        index += length;
+    }
+&nbsp;
+    printf("\nAtari memory has been initialized\n");
+&nbsp;
+    free(bytes);
+    return 0;
+}
+</pre>
+
 
 
 <p><a name="k13"></a></p>
 <h2 id="k13">13. Simulace běhu programu s&nbsp;měřením počtu cyklů</h2>
+
+<p>Dále musíme zjistit počáteční adresu programu. Ta je uložena na adrese $02e2
+(soubory XEX typicky obsahují segment vyhrazený jen pro tyto dva bajty).
+Zjistíme tuto adresu, provedeme simulaci resetu MOS 6502 a následně mu tuto
+adresu &bdquo;vnutíme&ldquo; do registru <strong>PC</strong>:</p>
+
+<pre>
+const uint16_t INIT_AD = 0x02e2;
+uint16_t       start_address = read6502(INIT_AD) + (read6502(INIT_AD + 1) &lt;&lt; 8);
+printf("Start address: $%04x\n", start_address);
+&nbsp;
+reset6502();
+PC = start_address;
+</pre>
+
+<p>Nyní již můžeme simulovat běh programu, tj.&nbsp;procházet a vykonávat
+jednotlivé instrukce mikroprocesoru MOS 6502 (pochopitelně včetně skoků atd.).
+U každé instrukce se vypíše obsah registrů, počet cyklů a taktéž výpis
+instrukce (viz další text). Simulace se provádí ve smyčce, která je ukončena
+v&nbsp;případě, že se provede instrukce <strong>RTS</strong>, která způsobí
+podtečení zásobníku. Teoreticky může špatný program provést i instrukci
+<strong>PLA</strong> nebo <strong>PLP</strong> se stejným důsledkem. Nakonec se
+vypíše i celkový počet cyklů:</p>
+
+<pre>
+long int total_cycles = 0;
+while (1) {
+    uint16_t oldPC = PC;
+    int      cycles = step6502();
+    total_cycles += cycles;
+    printf("PC=%04X ", PC);
+    printf("SP=01%02X ", SP);
+    printf("A=%02X X=%02X Y=%02X ", A, X, Y);
+    printf("P=%02X ", getP());
+    printf("cycles=%d ", cycles);
+    disassemble(oldPC);
+&nbsp;
+    <i>// stack underflow detection</i>
+    <i>// (happen on the last RTS instruction)</i>
+    if (SP &gt;= 254) {
+        break;
+    }
+}
+printf("Total cycles: %ld\n", total_cycles);
+</pre>
+
+<p>Ještě pro úplnost doplním, že funkce pro výpis provedené instrukce, je
+vlastně relativně jednoduchá &ndash; kód instrukce se převede na trojici znaků,
+dále se zjistí adresovací režim a taktéž další bajt až dva bajty, které
+obsahují buď přímou konstantu (<i>Immediate</i>), relativní nebo absolutní
+adresu. Je zapotřebí pouze naplnit tabulku s&nbsp;operačními kódy a pomocnou
+funkci, která na základě adresovacího režimu (už ne kódu instrukce!) zjistí
+celkovou délku instrukce v&nbsp;bajtech):</p>
+
+<pre>
+<i>/* Returns the encoded length of an instruction */</i>
+static int <strong>instruction_length</strong>(AddressMode m) {
+    switch (m) {
+    case IMP:
+    case ACC:
+        return 1;
+    case ABS:
+    case ABSX:
+    case ABSY:
+    case IND:
+        return 3;
+    case IMM:
+    case ZP:
+    case ZPX:
+    case ZPY:
+    case INDX:
+    case INDY:
+    case REL:
+        return 2;
+    default:
+        return 0;
+    }
+}
+&nbsp;
+&nbsp;
+&nbsp;
+<i>/**</i>
+<i> * Prints a human-readable disassembly of the instruction at PC.</i>
+<i> *</i>
+<i> * The instruction bytes are read from the global emulated memory array.</i>
+<i> * Relative branch operands are displayed as their calculated destination.</i>
+<i> */</i>
+void <strong>disassemble</strong>(uint16_t PC) {
+    unsigned char opcode = read6502(PC);
+&nbsp;
+    const Op op = ops[opcode];
+    int      len = instruction_length(op.mode);
+&nbsp;
+    if (!op.name || len == 0) {
+        printf("%04X  .byte $%02X  ; unknown/unsupported opcode\n",
+               PC, opcode);
+        return;
+    }
+    <i>/* one byte after opcode: constant or relative offset */</i>
+    uint8_t lo = read6502(PC + 1);
+&nbsp;
+    <i>/* two bytes after opcode: address */</i>
+    uint16_t addr = lo | ((uint16_t)read6502(PC + 2) &lt;&lt; 8);
+&nbsp;
+    printf("%04X  %-3s", PC, op.name);
+&nbsp;
+    switch (op.mode) {
+    case IMP:
+        break;
+    case ACC:
+        printf(" A");
+        break;
+    case IMM:
+        printf(" #$%02X", lo);
+        break;
+    case ZP:
+        printf(" $%02X", lo);
+        break;
+    case ZPX:
+        printf(" $%02X,X", lo);
+        break;
+    case ZPY:
+        printf(" $%02X,Y", lo);
+        break;
+    case ABS:
+        printf(" $%04X", addr);
+        break;
+    case ABSX:
+        printf(" $%04X,X", addr);
+        break;
+    case ABSY:
+        printf(" $%04X,Y", addr);
+        break;
+    case IND:
+        printf(" ($%04X)", addr);
+        break;
+    case INDX:
+        printf(" ($%02X,X)", lo);
+        break;
+    case INDY:
+        printf(" ($%02X),Y", lo);
+        break;
+    case REL: {
+        int8_t   offset = (int8_t)lo;
+        uint16_t target = (uint16_t)(PC + 2 + offset);
+        printf(" $%04X", target);
+        break;
+    }
+    default:
+        break;
+    }
+    putchar('\n');
+}
+</pre>
 
 
 
@@ -1777,6 +2058,9 @@ jakým způsobem se jednotlivé příklady přeložily do výsledného XEX soubo
 <tr><td>268</td><td>gtia_mode_1.map</td><td>mapa paměti; soubor vytvořený linkerem</td><td><a href="https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_1.map">https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_1.map</a></td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
 <tr><td>269</td><td>gtia_mode_2.asm</td><td>nastavení GTIA režimu 9 s&nbsp;vykreslením vzorku barev</td><td><a href="https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2.asm">https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2.asm</a></td></tr>
+<tr><td>270</td><td>gtia_mode_2_list.asm</td><td>&bdquo;listing&ldquo; vygenerovaný assemblerem</td><td><a href="https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2_list.asm">https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2_list.asm</a></td></tr>
+<tr><td>271</td><td>gtia_mode_2.map</td><td>mapa paměti; soubor vytvořený linkerem</td><td><a href="https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2.map">https://github.com/tisnik/8bit-fame/blob/master/Atari800-ca65/gtia_mode_2.map</a></td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
 </table>
 
 
